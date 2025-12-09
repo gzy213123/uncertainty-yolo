@@ -1,0 +1,39 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.dll
+
+# Environments
+.env
+.venv
+
+# Training outputs and logs
+runs/
+logs/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.npy
+*.npz
+*.csv
+*.log
+
+# Datasets and large assets
+Cityscapes*/
+datasets/
+data/
+trajectory_prediction_data/
+*.zip
+
+# IDE/editor
+.vscode/
+.idea/
+*.code-workspace
+
+# OS
+.DS_Store
+Thumbs.db

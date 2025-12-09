@@ -1,0 +1,67 @@
+# Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
+# Dataset configuration for foggy Cityscapes object detection with uncertainty quantification
+
+# Dataset paths (relative to this file)
+path: F:/Paper/datasets  # root directory
+train: Cityscapes_Uncertainty_Foggy/leftImg8bit/train  # training foggy images
+val: Cityscapes_Uncertainty_Foggy/leftImg8bit/val      # validation foggy images
+test: Cityscapes_Uncertainty_Foggy/leftImg8bit/test    # test foggy images (optional)
+
+# Label paths (YOLO format labels)
+train_labels: Cityscapes_yolo/labels/train  # training labels
+val_labels: Cityscapes_yolo/labels/val      # validation labels
+test_labels: Cityscapes_yolo/labels/test    # test labels (optional)
+
+# Classes for Cityscapes object detection (8 classes)
+names:
+  0: car
+  1: person
+  2: rider
+  3: truck
+  4: bus
+  5: train
+  6: motorcycle
+  7: bicycle
+
+# Dataset information
+nc: 8  # number of classes
+
+# Training configuration
+img_size: 640
+physics_uncertainty_root: F:/Paper/datasets/Cityscapes_Uncertainty_Foggy/leftImg8bit
+
+# Fog levels to include (matches our fog generation)
+fog_levels: [0.005, 0.01, 0.02]
+
+# Dataset statistics
+# Expected structure:
+# leftImg8bit/train/
+# ├── aachen/
+# │   ├── aachen_000000_000019_leftImg8bit_foggy_beta_0.005.png
+# │   ├── aachen_000000_000019_leftImg8bit_foggy_beta_0.010.png
+# │   └── aachen_000000_000019_leftImg8bit_foggy_beta_0.020.png
+# └── ... (other cities)
+#
+# leftImg8bit/train/labels/
+# ├── aachen/
+# │   ├── aachen_000000_000019.txt
+# │   └── ... (corresponding YOLO format labels)
+#
+# leftImg8bit/train/
+# ├── aachen_000000_000019_uncertainty.npy
+# ├── aachen_000000_000019_combined_uncertainty.npy
+# └── ... (physics uncertainty files)
+
+# Download script (optional)
+download: |
+  """
+  Dataset preparation script for foggy Cityscapes
+
+  This dataset should contain:
+  1. Foggy images with naming format: {filename}_leftImg8bit_foggy_beta_{level}.png
+  2. Physics uncertainty maps: {filename}_uncertainty.npy
+  3. YOLO format labels: {filename}.txt
+
+  For more information about dataset preparation, see:
+  https://docs.ultralytics.com/datasets/detect/
+  """
