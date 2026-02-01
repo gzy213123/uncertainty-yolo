@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from ultralytics.utils import LOGGER
 from ultralytics.utils.metrics import OKS_SIGMA
 from ultralytics.utils.ops import crop_mask, xywh2xyxy, xyxy2xywh
 from ultralytics.utils.tal import RotatedTaskAlignedAssigner, TaskAlignedAssigner, dist2bbox, dist2rbox, make_anchors
@@ -203,10 +204,12 @@ class v8DetectionLoss:
         self.bce = nn.BCEWithLogitsLoss(reduction="none")
         self.hyp = h
         self.hyp_uncertainty = getattr(h, "uncertainty", 0.05)  # auxiliary weight
+        self.hyp_nll = getattr(h, "nll", 1.0)  # NLL weight for bbox uncertainty
         self.uncertainty_modules = [mod for mod in model.model.modules() if mod.__class__.__name__ == "DataUncertaintyEstimator"]
         self.stride = m.stride  # model strides
         self.nc = m.nc  # number of classes
-        self.no = m.nc + m.reg_max * 4
+        self.reg_extra = getattr(m, "reg_extra", 0)
+        self.no = m.nc + m.reg_max * 4 + self.reg_extra
         self.reg_max = m.reg_max
         self.device = device
 
@@ -215,6 +218,7 @@ class v8DetectionLoss:
         self.assigner = TaskAlignedAssigner(topk=tal_topk, num_classes=self.nc, alpha=0.5, beta=6.0)
         self.bbox_loss = BboxLoss(m.reg_max).to(device)
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
+        self._nll_iter = 0
 
     def preprocess(self, targets: torch.Tensor, batch_size: int, scale_tensor: torch.Tensor) -> torch.Tensor:
         """Preprocess targets by converting to tensor format and scaling coordinates."""
@@ -246,12 +250,16 @@ class v8DetectionLoss:
         """Calculate the sum of the loss for box, cls and dfl multiplied by batch size."""
         loss = torch.zeros(3, device=self.device)  # box, cls, dfl
         feats = preds[1] if isinstance(preds, tuple) else preds
-        pred_distri, pred_scores = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2).split(
-            (self.reg_max * 4, self.nc), 1
-        )
+        pred_cat = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2)
+        if self.reg_extra:
+            pred_distri, pred_scores, pred_logvar = pred_cat.split((self.reg_max * 4, self.nc, self.reg_extra), 1)
+        else:
+            pred_distri, pred_scores = pred_cat.split((self.reg_max * 4, self.nc), 1)
 
         pred_scores = pred_scores.permute(0, 2, 1).contiguous()
         pred_distri = pred_distri.permute(0, 2, 1).contiguous()
+        if self.reg_extra:
+            pred_logvar = pred_logvar.permute(0, 2, 1).contiguous()
 
         dtype = pred_scores.dtype
         batch_size = pred_scores.shape[0]
@@ -297,9 +305,42 @@ class v8DetectionLoss:
                 fg_mask,
             )
 
+        loss_nll = None
+        # Heteroscedastic Gaussian NLL on l/t/r/b distances (anchor-point space)
+        if self.reg_extra and fg_mask.sum() and self.hyp_nll > 0:
+            # pred_logvar: (B, N, 4) -> (N_pos, 4)
+            pred_logvar_pos = pred_logvar[fg_mask]
+            # pred_distri: (B, N, 4*reg_max) -> (N_pos, 4)
+            pred_distri_pos = pred_distri[fg_mask]
+            pred_ltrb_mu = (
+                pred_distri_pos.view(-1, 4, self.reg_max)
+                .softmax(2)
+                .matmul(self.proj.type(pred_distri_pos.dtype))
+            )
+            # target l/t/r/b distances from anchor points in grid units
+            target_ltrb = bbox2dist(anchor_points, target_bboxes / stride_tensor, self.reg_max - 1)
+            target_ltrb_pos = target_ltrb[fg_mask]
+            s = pred_logvar_pos.clamp(min=-10.0, max=10.0)
+            nll = 0.5 * (torch.exp(-s) * (target_ltrb_pos - pred_ltrb_mu).pow(2) + s).sum(1)
+            loss_nll = nll.mean()
+
+            # Lightweight logging for debugging (every 100 iterations)
+            self._nll_iter += 1
+            if self._nll_iter % 100 == 0:
+                mean_logvar = s.mean()
+                mean_sigma = torch.exp(0.5 * s).mean()
+                if torch.isfinite(loss_nll) and torch.isfinite(mean_logvar) and torch.isfinite(mean_sigma):
+                    LOGGER.info(
+                        f"loss_nll={loss_nll.item():.4f} "
+                        f"mean_logvar={mean_logvar.item():.4f} "
+                        f"mean_sigma={mean_sigma.item():.4f}"
+                    )
+
         loss[0] *= self.hyp.box  # box gain
         loss[1] *= self.hyp.cls  # cls gain
         loss[2] *= self.hyp.dfl  # dfl gain
+        if loss_nll is not None:
+            loss[0] = loss[0] + self.hyp_nll * loss_nll
 
         # Auxiliary uncertainty regularization (Gaussian-based surrogate)
         if self.uncertainty_modules and self.hyp_uncertainty > 0:
@@ -329,9 +370,11 @@ class v8SegmentationLoss(v8DetectionLoss):
         loss = torch.zeros(4, device=self.device)  # box, seg, cls, dfl
         feats, pred_masks, proto = preds if len(preds) == 3 else preds[1]
         batch_size, _, mask_h, mask_w = proto.shape  # batch size, number of masks, mask height, mask width
-        pred_distri, pred_scores = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2).split(
-            (self.reg_max * 4, self.nc), 1
-        )
+        pred_cat = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2)
+        if self.reg_extra:
+            pred_distri, pred_scores, pred_logvar = pred_cat.split((self.reg_max * 4, self.nc, self.reg_extra), 1)
+        else:
+            pred_distri, pred_scores = pred_cat.split((self.reg_max * 4, self.nc), 1)
 
         # B, grids, ..
         pred_scores = pred_scores.permute(0, 2, 1).contiguous()
@@ -514,9 +557,11 @@ class v8PoseLoss(v8DetectionLoss):
         """Calculate the total loss and detach it for pose estimation."""
         loss = torch.zeros(5, device=self.device)  # box, cls, dfl, kpt_location, kpt_visibility
         feats, pred_kpts = preds if isinstance(preds[0], list) else preds[1]
-        pred_distri, pred_scores = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2).split(
-            (self.reg_max * 4, self.nc), 1
-        )
+        pred_cat = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2)
+        if self.reg_extra:
+            pred_distri, pred_scores, pred_logvar = pred_cat.split((self.reg_max * 4, self.nc, self.reg_extra), 1)
+        else:
+            pred_distri, pred_scores = pred_cat.split((self.reg_max * 4, self.nc), 1)
 
         # B, grids, ..
         pred_scores = pred_scores.permute(0, 2, 1).contiguous()
@@ -699,9 +744,11 @@ class v8OBBLoss(v8DetectionLoss):
         loss = torch.zeros(3, device=self.device)  # box, cls, dfl
         feats, pred_angle = preds if isinstance(preds[0], list) else preds[1]
         batch_size = pred_angle.shape[0]  # batch size, number of masks, mask height, mask width
-        pred_distri, pred_scores = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2).split(
-            (self.reg_max * 4, self.nc), 1
-        )
+        pred_cat = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2)
+        if self.reg_extra:
+            pred_distri, pred_scores, pred_logvar = pred_cat.split((self.reg_max * 4, self.nc, self.reg_extra), 1)
+        else:
+            pred_distri, pred_scores = pred_cat.split((self.reg_max * 4, self.nc), 1)
 
         # b, grids, ..
         pred_scores = pred_scores.permute(0, 2, 1).contiguous()

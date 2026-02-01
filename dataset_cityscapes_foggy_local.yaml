@@ -1,0 +1,24 @@
+# Ultralytics YOLO 🚀, AGPL-3.0 license
+# Local dataset configuration for foggy Cityscapes (Windows)
+
+path: F:/Paper/datasets/Foggy
+train: images/train
+val: images/val
+test: images/test
+
+names:
+  0: car
+  1: person
+  2: rider
+  3: truck
+  4: bus
+  5: train
+  6: motorcycle
+  7: bicycle
+
+nc: 8
+
+img_size: 640
+physics_uncertainty_root: F:/Paper/datasets/Foggy/images
+
+fog_levels: [0.005, 0.01, 0.02]

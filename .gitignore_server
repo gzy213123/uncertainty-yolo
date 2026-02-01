@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+dist/
+build/
+
+# 训练输出
+runs/
+*.log
+*.png
+*.jpg
+
+# 数据集（不要上传！）
+datasets/
+Cityscapes/
+*.npy
+data/
+
+# 模型权重（可选，建议用Git LFS或单独存储）
+*.pt
+*.pth
+*.onnx
+weights/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 临时文件
+tmp/
+temp/
+*.tmp
+.cache/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# 环境
+env/
+venv/
+*.yaml
+*.yml
+!dataset_cityscapes_foggy.yaml
+!yolo11l_oracle_4ch.yaml

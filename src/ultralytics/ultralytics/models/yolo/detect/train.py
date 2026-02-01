@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import random
 from copy import copy
 from typing import Any
@@ -10,6 +11,7 @@ from typing import Any
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from ultralytics.data import build_dataloader, build_yolo_dataset
 from ultralytics.engine.trainer import BaseTrainer
@@ -74,7 +76,59 @@ class DetectionTrainer(BaseTrainer):
             (Dataset): YOLO dataset object configured for the specified mode.
         """
         gs = max(int(unwrap_model(self.model).stride.max() if self.model else 0), 32)
+        # Ensure data channels align with model yaml (for validator warmup)
+        if hasattr(self, "model") and getattr(self.model, "yaml", None):
+            self.data["channels"] = self.model.yaml.get("ch", self.model.yaml.get("channels", 3))
+        # Local Windows override for foggy dataset paths
+        legacy_posix = "/root/autodl-tmp/datasets/Cityscapes_Uncertainty_Foggy"
+        legacy_win = "F:\\root\\autodl-tmp\\datasets\\Cityscapes_Uncertainty_Foggy"
+        local_root = "F:\\Paper\\datasets\\Foggy"
+        if isinstance(img_path, str) and os.path.isdir(local_root):
+            if legacy_posix in img_path or legacy_win in img_path:
+                img_path = img_path.replace(legacy_posix, local_root).replace(legacy_win, local_root)
+                LOGGER.info(f"Using local dataset path: {img_path}")
         return build_yolo_dataset(self.args, img_path, batch, self.data, mode=mode, rect=mode == "val", stride=gs)
+
+    @staticmethod
+    def _append_uncertainty_heatmap(batch: dict) -> dict:
+        """Append per-image uncertainty .npy as 4th channel (RGB + U)."""
+        current_images = batch["img"]
+        if current_images.shape[1] == 4:
+            return batch
+
+        batch_size, _, h, w = current_images.shape
+        device = current_images.device
+        image_paths = batch.get("im_file", [])
+        heatmap_list = []
+
+        for img_path in image_paths:
+            npy_path = img_path.replace("_foggy_", "_uncertainty_")
+            if npy_path.endswith(".png"):
+                npy_path = npy_path[:-4] + "_full.npy"
+
+            if os.path.exists(npy_path):
+                try:
+                    unc_arr = np.load(npy_path)
+                    unc_tensor = torch.from_numpy(unc_arr).float()
+                    if unc_tensor.shape != (h, w):
+                        unc_tensor = unc_tensor.unsqueeze(0).unsqueeze(0)
+                        unc_tensor = F.interpolate(unc_tensor, size=(h, w), mode="bilinear", align_corners=False)
+                        unc_tensor = unc_tensor.squeeze()
+                except Exception:
+                    unc_tensor = torch.zeros((h, w))
+            else:
+                unc_tensor = torch.zeros((h, w))
+
+            heatmap_list.append(unc_tensor)
+
+        if len(heatmap_list) != batch_size:
+            heatmap_batch = torch.zeros((batch_size, 1, h, w))
+        else:
+            heatmap_batch = torch.stack(heatmap_list).unsqueeze(1)
+
+        heatmap_batch = heatmap_batch.to(device=device, dtype=current_images.dtype)
+        batch["img"] = torch.cat([current_images, heatmap_batch], dim=1)
+        return batch
 
     def get_dataloader(self, dataset_path: str, batch_size: int = 16, rank: int = 0, mode: str = "train"):
         """Construct and return dataloader for the specified mode.
@@ -131,7 +185,34 @@ class DetectionTrainer(BaseTrainer):
                 ]  # new shape (stretched to gs-multiple)
                 imgs = nn.functional.interpolate(imgs, size=ns, mode="bilinear", align_corners=False)
             batch["img"] = imgs
+        batch = self._append_uncertainty_heatmap(batch)
         return batch
+
+    def get_model(self, cfg=None, weights=None, verbose=True):
+        model = super().get_model(cfg=cfg, weights=weights, verbose=verbose)
+        # Ensure first conv matches 4-channel input when model yaml specifies ch=4
+        desired_ch = model.yaml.get("ch", 3) if hasattr(model, "yaml") else 3
+        first_layer = model.model[0]
+        if desired_ch == 4 and hasattr(first_layer, "conv") and isinstance(first_layer.conv, nn.Conv2d):
+            old_conv = first_layer.conv
+            if old_conv.in_channels == 3:
+                LOGGER.info("Modifying model structure: layer 0 in_channels 3 -> 4")
+                new_conv = nn.Conv2d(
+                    in_channels=4,
+                    out_channels=old_conv.out_channels,
+                    kernel_size=old_conv.kernel_size,
+                    stride=old_conv.stride,
+                    padding=old_conv.padding,
+                    bias=old_conv.bias is not None,
+                )
+                # Copy weights for RGB and initialize 4th channel as mean
+                with torch.no_grad():
+                    new_conv.weight[:, :3, :, :] = old_conv.weight
+                    new_conv.weight[:, 3:4, :, :] = old_conv.weight.mean(dim=1, keepdim=True)
+                    if old_conv.bias is not None:
+                        new_conv.bias.copy_(old_conv.bias)
+                first_layer.conv = new_conv
+        return model
 
     def set_model_attributes(self):
         """Set model attributes based on dataset information."""

@@ -87,11 +87,16 @@ class Detect(nn.Module):
         self.nc = nc  # number of classes
         self.nl = len(ch)  # number of detection layers
         self.reg_max = 16  # DFL channels (ch[0] // 16 to scale 4/8/12/16/20 for n/s/m/l/x)
-        self.no = nc + self.reg_max * 4  # number of outputs per anchor
+        self.reg_extra = 4  # log-variance (logvar_*) channels for bbox uncertainty
+        self.no = nc + self.reg_max * 4 + self.reg_extra  # number of outputs per anchor
         self.stride = torch.zeros(self.nl)  # strides computed during build
         c2, c3 = max((16, ch[0] // 4, self.reg_max * 4)), max(ch[0], min(self.nc, 100))  # channels
         self.cv2 = nn.ModuleList(
             nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 4 * self.reg_max, 1)) for x in ch
+        )
+        # Extra bbox uncertainty head: outputs logvar_x/y/w/h (s = log(sigma^2))
+        self.cv2_logvar = nn.ModuleList(
+            nn.Sequential(Conv(x, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, self.reg_extra, 1)) for x in ch
         )
         self.cv3 = (
             nn.ModuleList(nn.Sequential(Conv(x, c3, 3), Conv(c3, c3, 3), nn.Conv2d(c3, self.nc, 1)) for x in ch)
@@ -110,6 +115,7 @@ class Detect(nn.Module):
         if self.end2end:
             self.one2one_cv2 = copy.deepcopy(self.cv2)
             self.one2one_cv3 = copy.deepcopy(self.cv3)
+            self.one2one_cv2_logvar = copy.deepcopy(self.cv2_logvar)
 
     def forward(self, x: list[torch.Tensor]) -> list[torch.Tensor] | tuple:
         """Concatenate and return predicted bounding boxes and class probabilities."""
@@ -117,7 +123,9 @@ class Detect(nn.Module):
             return self.forward_end2end(x)
 
         for i in range(self.nl):
-            x[i] = torch.cat((self.cv2[i](x[i]), self.cv3[i](x[i])), 1)
+            mu_dist = self.cv2[i](x[i])
+            logvar_bbox = self.cv2_logvar[i](x[i])
+            x[i] = torch.cat((mu_dist, self.cv3[i](x[i]), logvar_bbox), 1)
         if self.training:  # Training path
             return x
         y = self._inference(x)
@@ -134,11 +142,15 @@ class Detect(nn.Module):
                 processed detections or tuple with detections and raw outputs.
         """
         x_detach = [xi.detach() for xi in x]
-        one2one = [
-            torch.cat((self.one2one_cv2[i](x_detach[i]), self.one2one_cv3[i](x_detach[i])), 1) for i in range(self.nl)
-        ]
+        one2one = []
         for i in range(self.nl):
-            x[i] = torch.cat((self.cv2[i](x[i]), self.cv3[i](x[i])), 1)
+            mu_dist = self.one2one_cv2[i](x_detach[i])
+            logvar_bbox = self.one2one_cv2_logvar[i](x_detach[i])
+            one2one.append(torch.cat((mu_dist, self.one2one_cv3[i](x_detach[i]), logvar_bbox), 1))
+        for i in range(self.nl):
+            mu_dist = self.cv2[i](x[i])
+            logvar_bbox = self.cv2_logvar[i](x[i])
+            x[i] = torch.cat((mu_dist, self.cv3[i](x[i]), logvar_bbox), 1)
         if self.training:  # Training path
             return {"one2many": x, "one2one": one2one}
 
@@ -162,8 +174,9 @@ class Detect(nn.Module):
             self.anchors, self.strides = (x.transpose(0, 1) for x in make_anchors(x, self.stride, 0.5))
             self.shape = shape
 
-        box, cls = x_cat.split((self.reg_max * 4, self.nc), 1)
-        dbox = self.decode_bboxes(self.dfl(box), self.anchors.unsqueeze(0)) * self.strides
+        # Split into mu_dist (DFL), cls logits, and logvar (unused in inference output)
+        mu_dist, cls, logvar_bbox = x_cat.split((self.reg_max * 4, self.nc, self.reg_extra), 1)
+        dbox = self.decode_bboxes(self.dfl(mu_dist), self.anchors.unsqueeze(0)) * self.strides
         return torch.cat((dbox, cls.sigmoid()), 1)
 
     def bias_init(self):
