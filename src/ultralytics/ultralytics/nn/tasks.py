@@ -381,8 +381,6 @@ class DetectionModel(BaseModel):
             self.yaml["backbone"][0][2] = "nn.Identity"
 
         # Define model
-        # Respect custom input channels from YAML if provided (e.g., ch: 4)
-        ch = self.yaml.get("ch", self.yaml.get("channels", ch))
         self.yaml["channels"] = ch  # save channels
         if nc and nc != self.yaml["nc"]:
             LOGGER.info(f"Overriding model.yaml nc={self.yaml['nc']} with nc={nc}")

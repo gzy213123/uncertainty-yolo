@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import os
-import numpy as np
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 import torch.distributed as dist
 
 from ultralytics.data import build_dataloader, build_yolo_dataset, converter
@@ -75,35 +73,6 @@ class DetectionValidator(BaseValidator):
             if isinstance(v, torch.Tensor):
                 batch[k] = v.to(self.device, non_blocking=self.device.type == "cuda")
         batch["img"] = (batch["img"].half() if self.args.half else batch["img"].float()) / 255
-        # Append uncertainty heatmap (RGB + U) for 4-channel models
-        current_images = batch["img"]
-        if current_images.shape[1] == 3:
-            batch_size, _, h, w = current_images.shape
-            image_paths = batch.get("im_file", [])
-            heatmap_list = []
-            for img_path in image_paths:
-                npy_path = img_path.replace("_foggy_", "_uncertainty_")
-                if npy_path.endswith(".png"):
-                    npy_path = npy_path[:-4] + "_full.npy"
-                if os.path.exists(npy_path):
-                    try:
-                        unc_arr = np.load(npy_path)
-                        unc_tensor = torch.from_numpy(unc_arr).float()
-                        if unc_tensor.shape != (h, w):
-                            unc_tensor = unc_tensor.unsqueeze(0).unsqueeze(0)
-                            unc_tensor = F.interpolate(
-                                unc_tensor, size=(h, w), mode="bilinear", align_corners=False
-                            ).squeeze()
-                    except Exception:
-                        unc_tensor = torch.zeros((h, w))
-                else:
-                    unc_tensor = torch.zeros((h, w))
-                heatmap_list.append(unc_tensor)
-            if len(heatmap_list) == batch_size:
-                heatmap_batch = torch.stack(heatmap_list).unsqueeze(1).to(
-                    device=current_images.device, dtype=current_images.dtype
-                )
-                batch["img"] = torch.cat([current_images, heatmap_batch], dim=1)
         return batch
 
     def init_metrics(self, model: torch.nn.Module) -> None:
