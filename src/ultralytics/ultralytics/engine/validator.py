@@ -173,13 +173,6 @@ class BaseValidator:
 
             if str(self.args.data).rsplit(".", 1)[-1] in {"yaml", "yml"}:
                 self.data = check_det_dataset(self.args.data)
-                # Ensure channels align with model yaml (e.g., ch: 4)
-                try:
-                    model_yaml = getattr(model, "yaml", None)
-                    if model_yaml:
-                        self.data["channels"] = model_yaml.get("ch", model_yaml.get("channels", self.data.get("channels", 3)))
-                except Exception:
-                    pass
             elif self.args.task == "classify":
                 self.data = check_cls_dataset(self.args.data, split=self.args.split)
             else:
